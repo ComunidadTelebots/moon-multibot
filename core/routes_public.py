@@ -12,6 +12,7 @@ consumir la API desde el navegador.
 import hmac
 import hashlib
 import json
+import re
 import datetime
 import time
 import secrets
@@ -78,12 +79,14 @@ def _verify_init_data(init_data, max_age=86400):
          defecto) o con reloj en el futuro (> _AUTH_DATE_SKEW).
       2) firma SOLO contra el token del bot del hub, no contra cualquier bot.
     Devuelve el dict de usuario si la firma es válida y vigente, o None."""
-    try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
-    except Exception:
+    if not isinstance(init_data, str):
         return None
-    recv_hash = pairs.pop("hash", None)
-    if not recv_hash:
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True, errors="strict"))
+    except ValueError:
+        return None
+    recv_hash = pairs.pop("hash", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", recv_hash):
         return None
     # 1) Vigencia (auth_date sí forma parte del data_check_string; solo se saca 'hash').
     try:
@@ -107,15 +110,19 @@ def _verify_init_data(init_data, max_age=86400):
     if not tokens_to_try:
         return None
 
-    data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    try:
+        data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs)).encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     for token in tokens_to_try:
         secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
-        calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        calc = hmac.new(secret, data_check, hashlib.sha256).hexdigest()
         if hmac.compare_digest(calc, recv_hash):
             try:
-                return json.loads(pairs.get("user", "{}"))
-            except Exception:
-                return {}
+                user = json.loads(pairs.get("user", "{}"))
+            except json.JSONDecodeError:
+                return None
+            return user if isinstance(user, dict) else None
     return None
 
 
@@ -135,8 +142,10 @@ def tg_auth():
     Si lo es, emite un JWT válido para el panel admin (auto-login)."""
     if request.method == "OPTIONS":
         return ("", 204)
-    init_data = (request.json or {}).get("initData", "")
-    user = _verify_init_data(init_data)
+    body = request.get_json()
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "Solicitud de acceso no válida"}), 400
+    user = _verify_init_data(body.get("initData", ""))
     if user is None:
         return jsonify({"ok": False, "error": "initData inválido"}), 401
     is_master = _master_id is not None and str(user.get("id")) == str(_master_id)
